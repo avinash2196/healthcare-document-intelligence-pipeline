@@ -1,4 +1,5 @@
 # Healthcare Document Intelligence Pipeline
+[![Code Validation](https://github.com/avinash2196/healthcare-document-intelligence-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/avinash2196/healthcare-document-intelligence-pipeline/actions/workflows/ci.yml)
 
 An event-driven document-processing pipeline that extracts structured information from synthetic healthcare documents using Google Cloud Document AI, Cloud Functions, Cloud Storage, and BigQuery.
 
