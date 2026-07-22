@@ -1,0 +1,33 @@
+# Environment and local secrets
+.env*
+!.env.example
+credentials/
+secrets/
+service-account*.json
+*-credentials.json
+application_default_credentials.json
+
+# Certificates and keys
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local GCP state
+.gcloud/
+
+# Local document processing artifacts
+tmp/
+downloads/
+local-input/
+local-output/
+
+# IDE and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Test and coverage output
+coverage/
+.nyc_output/

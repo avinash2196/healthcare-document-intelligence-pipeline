@@ -1,0 +1,14 @@
+{
+  "PatientName": "Jordan Lee",
+  "DateofBirth": "1990-04-12",
+  "Gender": "Other",
+  "ContactNumber": "555-010-2040",
+  "Address": "100 Example Avenue, Sample City, TX 75001",
+  "InsuranceProvider": "Example Health Plan",
+  "Symptoms": "Mild seasonal congestion and headache",
+  "DoctorName": "Dr. Taylor Morgan",
+  "AppointmentDate": "2026-08-10",
+  "confidence": 0.9475,
+  "DocName": "patient-intake-example.pdf",
+  "ProcessedAt": "2026-07-16T12:00:00.000Z"
+}
