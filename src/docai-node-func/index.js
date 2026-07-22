@@ -8,52 +8,79 @@ const {
 const { BigQuery } = require('@google-cloud/bigquery');
 const { Storage } = require('@google-cloud/storage');
 
-const projectId = process.env.PROJECT_ID;
-const location = process.env.LOCATION;
-const processorId = process.env.PROCESSOR_ID;
-const bqTable = process.env.BQ_TABLE;
+const projectId = process.env.PROJECT_ID?.trim();
+const location = process.env.LOCATION?.trim().toLowerCase();
+const processorId = process.env.PROCESSOR_ID?.trim();
+const bqTable = process.env.BQ_TABLE?.trim();
 
-const REQUIRED_ENVIRONMENT_VARIABLES = {
+const REQUIRED_ENVIRONMENT_VARIABLES = Object.freeze({
     PROJECT_ID: projectId,
     LOCATION: location,
     PROCESSOR_ID: processorId,
     BQ_TABLE: bqTable,
-};
+});
 
 /**
- * Writes structured logs without including document content, filenames,
- * Cloud Storage paths, patient fields, or infrastructure identifiers.
+ * Explicit allowlist of Document AI entity types that can update
+ * extracted-data fields.
+ *
+ * Application-managed fields such as confidence, DocName, ProcessedAt,
+ * and documentId cannot be overwritten by processor output.
+ */
+const ENTITY_FIELD_MAP = Object.freeze({
+    PatientName: 'PatientName',
+    DateofBirth: 'DateofBirth',
+    Gender: 'Gender',
+    ContactNumber: 'ContactNumber',
+    Address: 'Address',
+    InsuranceProvider: 'InsuranceProvider',
+    Symptoms: 'Symptoms',
+    DoctorName: 'DoctorName',
+    AppointmentDate: 'AppointmentDate',
+});
+
+/**
+ * Writes structured logs without document content, filenames,
+ * Cloud Storage paths, extracted fields, or infrastructure identifiers.
  */
 function writeLog(level, eventName, details = {}) {
-    const payload = {
+    const message = JSON.stringify({
         event: eventName,
         ...details,
-    };
+    });
 
-    const logMethod =
-        typeof console[level] === 'function' ? console[level] : console.log;
-
-    logMethod(JSON.stringify(payload));
+    switch (level) {
+        case 'error':
+            console.error(message);
+            break;
+        case 'warn':
+            console.warn(message);
+            break;
+        default:
+            console.log(message);
+    }
 }
 
 /**
- * Supports both first-generation background events and second-generation
- * CloudEvents.
+ * Supports both first-generation background events and
+ * second-generation CloudEvents.
  */
 function getStorageEventData(event) {
     return event?.data ?? event ?? {};
 }
 
 /**
- * Creates a deterministic correlation identifier without logging the original
- * bucket name or object path.
+ * Creates a deterministic, non-identifying correlation identifier.
+ *
+ * The object generation is included when available so that two versions
+ * of the same Cloud Storage path receive different identifiers.
  */
-function createDocumentId(bucket, fileName) {
+function createDocumentId(bucket, fileName, generation = '') {
     return crypto
         .createHash('sha256')
-        .update(`${bucket}/${fileName}`)
+        .update(`${bucket}/${fileName}#${generation}`)
         .digest('hex')
-        .slice(0, 12);
+        .slice(0, 16);
 }
 
 /**
@@ -69,15 +96,24 @@ function validateEnvironment() {
             `Missing required environment variables: ${missingVariables.join(', ')}`
         );
     }
+
+    if (!/^[a-z0-9-]+$/.test(location)) {
+        throw new Error('LOCATION contains unsupported characters');
+    }
 }
 
 /**
  * Accepts either:
- *   project.dataset.table
- *   dataset.table
+ *
+ * project.dataset.table
+ * dataset.table
  */
 function parseBigQueryTable(tableReference) {
-    const parts = tableReference.split('.');
+    const parts = tableReference.split('.').map((part) => part.trim());
+
+    if (parts.some((part) => !part)) {
+        throw new Error('BQ_TABLE contains an empty project, dataset, or table');
+    }
 
     if (parts.length === 3) {
         return {
@@ -101,16 +137,83 @@ function parseBigQueryTable(tableReference) {
 }
 
 /**
- * Returns only the final object name, not its complete Cloud Storage path.
+ * Returns the final object name without exposing the complete
+ * Cloud Storage path.
  */
 function getBaseFileName(fileName) {
     return fileName.split('/').pop();
 }
 
-exports.processPdf = async (event, context) => {
+/**
+ * Produces an archive path that avoids collisions between files with
+ * the same basename in different upload folders or object generations.
+ */
+function createArchivePath(documentId, fileName) {
+    const baseFileName = getBaseFileName(fileName);
+    return `archive/${documentId}-${baseFileName}`;
+}
+
+/**
+ * Creates the initial structured record.
+ */
+function createMappedRecord(fileName) {
+    return {
+        PatientName: '',
+        DateofBirth: null,
+        Gender: '',
+        ContactNumber: '',
+        Address: '',
+        InsuranceProvider: '',
+        Symptoms: '',
+        DoctorName: '',
+        AppointmentDate: null,
+        confidence: 0,
+        DocName: getBaseFileName(fileName),
+        ProcessedAt: new Date().toISOString(),
+    };
+}
+
+/**
+ * Maps only explicitly approved Document AI entities.
+ */
+function mapEntities(entities, fileName) {
+    const mappedRecord = createMappedRecord(fileName);
+
+    let totalConfidence = 0;
+    let mappedFieldCount = 0;
+
+    for (const entity of entities) {
+        const targetField = ENTITY_FIELD_MAP[entity?.type];
+        const value = entity?.mentionText?.trim();
+        const confidence = Number(entity?.confidence) || 0;
+
+        if (!targetField || !value) {
+            continue;
+        }
+
+        mappedRecord[targetField] = value;
+        totalConfidence += confidence;
+        mappedFieldCount += 1;
+    }
+
+    if (mappedFieldCount > 0) {
+        mappedRecord.confidence = Number(
+            (totalConfidence / mappedFieldCount).toFixed(4)
+        );
+    }
+
+    return {
+        mappedRecord,
+        mappedFieldCount,
+    };
+}
+
+exports.processPdf = async (event) => {
     const eventData = getStorageEventData(event);
+
     const fileName = eventData.name;
     const bucket = eventData.bucket;
+    const generation = eventData.generation ?? '';
 
     if (!fileName || !bucket) {
         writeLog('error', 'invalid_storage_event', {
@@ -120,7 +223,7 @@ exports.processPdf = async (event, context) => {
         throw new Error('Storage event is missing a bucket or object name');
     }
 
-    const documentId = createDocumentId(bucket, fileName);
+    const documentId = createDocumentId(bucket, fileName, generation);
 
     if (!fileName.toLowerCase().endsWith('.pdf')) {
         writeLog('log', 'document_skipped', {
@@ -146,7 +249,10 @@ exports.processPdf = async (event, context) => {
         `projects/${projectId}/locations/${location}` +
         `/processors/${processorId}`;
 
-    const documentAiClient = new DocumentProcessorServiceClient();
+    const documentAiClient = new DocumentProcessorServiceClient({
+        apiEndpoint: `${location}-documentai.googleapis.com`,
+    });
+
     const storage = new Storage();
 
     writeLog('log', 'document_processing_started', {
@@ -178,47 +284,10 @@ exports.processPdf = async (event, context) => {
             entityCount: entities.length,
         });
 
-        const mappedRecord = {
-            PatientName: '',
-            DateofBirth: null,
-            Gender: '',
-            ContactNumber: '',
-            Address: '',
-            InsuranceProvider: '',
-            Symptoms: '',
-            DoctorName: '',
-            AppointmentDate: null,
-            confidence: 0,
-            DocName: getBaseFileName(fileName),
-            ProcessedAt: new Date().toISOString(),
-        };
-
-        let totalConfidence = 0;
-        let mappedFieldCount = 0;
-
-        for (const entity of entities) {
-            const key = entity.type;
-            const value = entity.mentionText?.trim();
-            const confidence = Number(entity.confidence) || 0;
-
-            if (
-                !key ||
-                !value ||
-                !Object.prototype.hasOwnProperty.call(mappedRecord, key)
-            ) {
-                continue;
-            }
-
-            mappedRecord[key] = value;
-            totalConfidence += confidence;
-            mappedFieldCount += 1;
-        }
-
-        if (mappedFieldCount > 0) {
-            mappedRecord.confidence = Number(
-                (totalConfidence / mappedFieldCount).toFixed(4)
-            );
-        }
+        const {
+            mappedRecord,
+            mappedFieldCount,
+        } = mapEntities(entities, fileName);
 
         writeLog('log', 'document_mapping_completed', {
             documentId,
@@ -259,7 +328,7 @@ exports.processPdf = async (event, context) => {
             throw error;
         }
 
-        const archivePath = `archive/${getBaseFileName(fileName)}`;
+        const archivePath = createArchivePath(documentId, fileName);
 
         await storage
             .bucket(bucket)
